@@ -35,6 +35,27 @@ namespace MK.Revit.RoomTagHalftone.Helpers
             });
         }
 
+        public static BitmapSource CreateFilterDuplicatesIcon(int size)
+        {
+            return Render(size, (dc, s) =>
+            {
+                DrawBaseCard(dc, s, Color.FromRgb(16, 185, 129));
+
+                // Background faded duplicate tag (behind)
+                var fadedPen = new Pen(new SolidColorBrush(Color.FromArgb(110, 148, 163, 184)), s * 0.06);
+                dc.DrawRoundedRectangle(null, fadedPen, new Rect(s * 0.28, s * 0.20, s * 0.50, s * 0.42), s * 0.06, s * 0.06);
+
+                // Foreground single kept Architectural tag (front, crisp cyan)
+                var frontFill = new SolidColorBrush(Color.FromRgb(15, 23, 42));
+                var frontPen = new Pen(new SolidColorBrush(Color.FromRgb(56, 189, 248)), s * 0.075);
+                dc.DrawRoundedRectangle(frontFill, frontPen, new Rect(s * 0.18, s * 0.34, s * 0.52, s * 0.44), s * 0.07, s * 0.07);
+
+                // Single "1" / check bar inside foreground tag
+                var accentBrush = new SolidColorBrush(Color.FromRgb(16, 185, 129));
+                dc.DrawRoundedRectangle(accentBrush, null, new Rect(s * 0.30, s * 0.51, s * 0.28, s * 0.09), s * 0.03, s * 0.03);
+            });
+        }
+
         public static BitmapSource CreateHalftoneOnlyIcon(int size)
         {
             return Render(size, (dc, s) =>
