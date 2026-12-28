@@ -45,7 +45,7 @@ namespace MK.Revit.RoomTagHalftone
                         LargeImage = IconHelper.CreateRoomTagHalftoneIcon(32),
                         Image = IconHelper.CreateRoomTagHalftoneIcon(16)
                     };
-                    PushButton mainBtn = splitButton.AddPushButton(mainBtnData);
+                    splitButton.AddPushButton(mainBtnData);
 
                     // 2. Halftone existing tags only (works on Plans, RCPs, Sections, Elevations)
                     var halftoneOnlyData = new PushButtonData(
@@ -87,9 +87,9 @@ namespace MK.Revit.RoomTagHalftone
                     };
                     _autoToggleButton = splitButton.AddPushButton(autoData);
 
-                    // Keep primary button as the default top button (not synchronized with secondary dropdown clicks)
+                    // Keep the first button (Room Tag Halftone) pinned as the default top SplitButton action.
+                    // Revit automatically sets Current to item[0] when IsSynchronizedWithCurrentItem = false.
                     splitButton.IsSynchronizedWithCurrentItem = false;
-                    splitButton.CurrentButton = mainBtn;
                 }
 
                 application.ViewActivated += OnViewActivated;
