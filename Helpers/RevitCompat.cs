@@ -1,9 +1,117 @@
 using System;
+using System.Collections.Generic;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.DB.Architecture;
+using Autodesk.Revit.DB.Mechanical;
 
 namespace MK.Revit.RoomTagHalftone.Helpers
 {
+    /// <summary>
+    /// Cached MEP Space lookup for a plan view so Room Tags and candidate Rooms can be mapped
+    /// to their containing MEP Space quickly and accurately across Revit 2021-2026.
+    /// </summary>
+    public sealed class ViewSpaceIndex
+    {
+        private readonly Document _doc;
+        private readonly Phase _viewPhase;
+        private readonly double _sampleZ;
+        private readonly List<(Space Space, long IdVal, double MinX, double MinY, double MaxX, double MaxY, double MidZ)> _spaces
+            = new List<(Space, long, double, double, double, double, double)>();
+
+        public int Count => _spaces.Count;
+
+        public ViewSpaceIndex(Document doc, View activeView)
+        {
+            _doc = doc;
+            if (doc == null || activeView == null) return;
+
+            Parameter phaseParam = activeView.get_Parameter(BuiltInParameter.VIEW_PHASE);
+            if (phaseParam != null)
+            {
+                ElementId pid = phaseParam.AsElementId();
+                if (pid != null && pid != ElementId.InvalidElementId)
+                    _viewPhase = doc.GetElement(pid) as Phase;
+            }
+
+            if (activeView is ViewPlan plan)
+            {
+                _sampleZ = RevitCompat.TryGetPlanCutPlaneZ(doc, plan)
+                    ?? (plan.GenLevel != null ? plan.GenLevel.Elevation + 3.0 : 3.0);
+            }
+            else
+            {
+                _sampleZ = 3.0;
+            }
+
+            try
+            {
+                using (var collector = new FilteredElementCollector(doc, activeView.Id)
+                    .OfCategory(BuiltInCategory.OST_MEPSpaces)
+                    .WhereElementIsNotElementType())
+                {
+                    foreach (Element elem in collector)
+                    {
+                        if (!(elem is Space sp) || sp.Area <= 0.0) continue;
+
+                        BoundingBoxXYZ bb = sp.get_BoundingBox(null);
+                        if (bb == null) continue;
+
+                        double midZ = (bb.Min.Z + bb.Max.Z) * 0.5;
+                        _spaces.Add((sp, RevitCompat.GetIdValue(sp.Id), bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y, midZ));
+                    }
+                }
+            }
+            catch
+            {
+                // Some non-plan views may not support space iteration; leave empty safely
+            }
+        }
+
+        /// <summary>
+        /// Finds the containing MEP Space ElementId value for a host-space point (XY + optional Z).
+        /// </summary>
+        public long? FindSpaceIdAtPoint(XYZ hostPoint)
+        {
+            if (hostPoint == null || _spaces.Count == 0) return null;
+
+            // 1. Fast native Revit lookup at view cut plane Z
+            try
+            {
+                XYZ probe = new XYZ(hostPoint.X, hostPoint.Y, _sampleZ);
+                Space hit = _viewPhase != null
+                    ? _doc.GetSpaceAtPoint(probe, _viewPhase)
+                    : _doc.GetSpaceAtPoint(probe);
+
+                if (hit != null && hit.Area > 0.0)
+                    return RevitCompat.GetIdValue(hit.Id);
+            }
+            catch
+            {
+                // Fall back to bounding-box prefiltered IsPointInSpace check
+            }
+
+            // 2. Fallback: bounding-box prefiltered geometric IsPointInSpace at each space's own mid-Z
+            const double xyTol = 0.05;
+            foreach (var entry in _spaces)
+            {
+                if (hostPoint.X < entry.MinX - xyTol || hostPoint.X > entry.MaxX + xyTol ||
+                    hostPoint.Y < entry.MinY - xyTol || hostPoint.Y > entry.MaxY + xyTol)
+                {
+                    continue;
+                }
+
+                try
+                {
+                    if (entry.Space.IsPointInSpace(new XYZ(hostPoint.X, hostPoint.Y, entry.MidZ)))
+                        return entry.IdVal;
+                }
+                catch { }
+            }
+
+            return null;
+        }
+    }
+
     /// <summary>
     /// Cross-version Revit API compatibility helpers for Revit 2021 through Revit 2026.
     /// </summary>
@@ -71,6 +179,62 @@ namespace MK.Revit.RoomTagHalftone.Helpers
         }
 
         /// <summary>
+        /// Resolves a RoomTag's source priority, display point (in host coordinates), and room name validity.
+        /// </summary>
+        public static void InspectRoomTagSource(
+            Document hostDoc,
+            RoomTag tag,
+            out long linkInstIdVal,
+            out string sourceName,
+            out int priority,
+            out XYZ hostPoint,
+            out bool hasValidRoomName)
+        {
+            linkInstIdVal = -1;
+            sourceName = hostDoc?.Title ?? "Host";
+            priority = RoomTagDeduplicator.ComputeSourcePriority(isFromLink: false, linkNameOrTitle: sourceName);
+            hostPoint = tag?.TagHeadPosition;
+            hasValidRoomName = false;
+
+            if (hostDoc == null || tag == null) return;
+
+            LinkElementId lid = tag.TaggedRoomId;
+            if (lid != null && lid.LinkInstanceId != null && lid.LinkInstanceId != ElementId.InvalidElementId)
+            {
+                linkInstIdVal = GetIdValue(lid.LinkInstanceId);
+                if (hostDoc.GetElement(lid.LinkInstanceId) is RevitLinkInstance linkInst)
+                {
+                    Document linkDoc = linkInst.GetLinkDocument();
+                    sourceName = (linkInst.Name ?? string.Empty) + " " + (linkDoc?.Title ?? string.Empty);
+                    priority = RoomTagDeduplicator.ComputeSourcePriority(isFromLink: true, linkNameOrTitle: sourceName);
+
+                    if (linkDoc != null && lid.LinkedElementId != null && lid.LinkedElementId != ElementId.InvalidElementId)
+                    {
+                        if (linkDoc.GetElement(lid.LinkedElementId) is Room linkedRoom)
+                        {
+                            hasValidRoomName = !string.IsNullOrWhiteSpace(linkedRoom.Name) && linkedRoom.Area > 0.0;
+                            if (hostPoint == null && linkedRoom.Location is LocationPoint lp)
+                            {
+                                hostPoint = linkInst.GetTotalTransform().OfPoint(lp.Point);
+                            }
+                        }
+                    }
+                }
+            }
+            else if (lid != null && lid.HostElementId != null && lid.HostElementId != ElementId.InvalidElementId)
+            {
+                if (hostDoc.GetElement(lid.HostElementId) is Room hostRoom)
+                {
+                    hasValidRoomName = !string.IsNullOrWhiteSpace(hostRoom.Name) && hostRoom.Area > 0.0;
+                    if (hostPoint == null && hostRoom.Location is LocationPoint lp)
+                    {
+                        hostPoint = lp.Point;
+                    }
+                }
+            }
+        }
+
+        /// <summary>
         /// Evaluates whether a room (in a linked or host model) intersects the active plan view's
         /// cut plane / view range and falls within the view's CropBox (when active).
         /// Used on Revit 2021-2023 where FilteredElementCollector(doc, viewId, linkId) is unavailable.
@@ -113,7 +277,6 @@ namespace MK.Revit.RoomTagHalftone.Helpers
             const double zTol = 0.25; // ~75 mm tolerance
             if (cutZ.HasValue)
             {
-                // Room must span across the view's cut plane (or overlap [bottomZ, topZ] when RCP/plan)
                 bool spansCut = cutZ.Value >= roomMinZ - zTol && cutZ.Value <= roomMaxZ + zTol;
                 if (!spansCut)
                 {
@@ -156,7 +319,7 @@ namespace MK.Revit.RoomTagHalftone.Helpers
             return true;
         }
 
-        private static double? TryGetPlanCutPlaneZ(Document doc, ViewPlan view)
+        public static double? TryGetPlanCutPlaneZ(Document doc, ViewPlan view)
         {
             return TryGetPlanPlaneZ(doc, view, PlanViewPlane.CutPlane);
         }
@@ -171,7 +334,6 @@ namespace MK.Revit.RoomTagHalftone.Helpers
                 ElementId levelId = range.GetLevelId(plane);
                 if (levelId == null || levelId == ElementId.InvalidElementId)
                 {
-                    // Associated level fallback for CutPlane
                     if (plane == PlanViewPlane.CutPlane && view.GenLevel != null)
                         return view.GenLevel.Elevation + range.GetOffset(plane);
                     return null;
