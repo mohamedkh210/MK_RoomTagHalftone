@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<RevitAddIns>
+  <AddIn Type="Application">
+    <Name>MK Room Tag Halftone</Name>
+    <Assembly>MK_RoomTagHalftone\MK_RoomTagHalftone.dll</Assembly>
+    <AddInId>C7E4A812-3D5F-4B91-A2E8-9F1C6B4D20E5</AddInId>
+    <FullClassName>MK.Revit.RoomTagHalftone.App</FullClassName>
+    <VendorId>MKBM</VendorId>
+    <VendorDescription>MK BIM Tools - Room Tag Visibility, Host/Linked Auto-Tagging &amp; Halftone Manager</VendorDescription>
+  </AddIn>
+</RevitAddIns>
