@@ -8,8 +8,9 @@ using MK.Revit.RoomTagHalftone.Services;
 namespace MK.Revit.RoomTagHalftone
 {
     /// <summary>
-    /// Primary 1-click command: unhides Room Tags (category & elements), tags untagged host + linked rooms,
-    /// and applies Halftone graphic override to all room tags in the active view.
+    /// Primary 1-click command: unhides Room Tags (category & elements), filters duplicate/stacked tags
+    /// (keeping 1 Architectural tag per Room & per MEP Space), tags untagged rooms (max 1 per Space),
+    /// and applies Halftone graphic override to all visible room tags in the active view.
     /// </summary>
     [Transaction(TransactionMode.Manual)]
     public class ShowAndHalftoneCommand : IExternalCommand
@@ -36,9 +37,15 @@ namespace MK.Revit.RoomTagHalftone
             var sb = new StringBuilder();
             sb.AppendLine($"Active View: {activeView.Name}");
             sb.AppendLine();
-            sb.AppendLine($"• Created Room Tags: {res.TotalCreated}  (Host: {res.CreatedHostTags}, Linked: {res.CreatedLinkedTags})");
+            sb.AppendLine($"• Created Room Tags: {res.TotalCreated}  (Arch/Linked: {res.CreatedLinkedTags}, Host: {res.CreatedHostTags})");
             sb.AppendLine($"• Unhidden Room Tags: {res.UnhiddenTags}" + (res.CategoryUnhidden ? "  (+ Room Tags category turned ON)" : ""));
+            sb.AppendLine($"• Filtered Duplicates (Hidden): {res.FilteredDuplicateTags}  (1 Arch tag kept per Room/Space)");
             sb.AppendLine($"• Applied Halftone: {res.HalftonedTags}  (Already halftone: {res.AlreadyHalftonedTags})");
+
+            if (res.DetectedSpaces > 0)
+            {
+                sb.AppendLine($"• MEP Spaces in View: {res.DetectedSpaces}  (enforced max 1 Room Tag per Space)");
+            }
 
             if (res.SkippedRooms > 0)
             {
@@ -52,6 +59,47 @@ namespace MK.Revit.RoomTagHalftone
             }
 
             TaskDialog.Show("MK Room Tag Halftone", sb.ToString().TrimEnd());
+            return Result.Succeeded;
+        }
+    }
+
+    /// <summary>
+    /// Filters duplicate/overlapping Room Tags in the active view so only ONE Architectural tag remains visible
+    /// per Room and per MEP Space — without creating any new tags.
+    /// </summary>
+    [Transaction(TransactionMode.Manual)]
+    public class FilterDuplicatesCommand : IExternalCommand
+    {
+        public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
+        {
+            UIDocument uidoc = commandData.Application?.ActiveUIDocument;
+            if (uidoc == null)
+            {
+                TaskDialog.Show("MK Room Tag Halftone", "Open a Revit project view first.");
+                return Result.Cancelled;
+            }
+
+            Document doc = uidoc.Document;
+            View activeView = doc.ActiveView;
+
+            RoomTagRunResult res = RoomTagHalftoneService.FilterDuplicateRoomTags(doc, activeView);
+            if (!res.Success)
+            {
+                TaskDialog.Show("MK Room Tag Halftone", res.ErrorMessage ?? "Operation could not be completed.");
+                return Result.Cancelled;
+            }
+
+            var sb = new StringBuilder();
+            sb.AppendLine($"Active View: {activeView.Name}");
+            sb.AppendLine();
+            sb.AppendLine($"• Kept Visible Room Tags: {res.KeptTags}  (Architectural priority)");
+            sb.AppendLine($"• Duplicate/Overlapping Tags Hidden: {res.FilteredDuplicateTags}");
+            if (res.DetectedSpaces > 0)
+            {
+                sb.AppendLine($"• MEP Spaces Enforced (max 1 tag/Space): {res.DetectedSpaces}");
+            }
+
+            TaskDialog.Show("MK Room Tag Halftone — Filter Duplicates", sb.ToString().TrimEnd());
             return Result.Succeeded;
         }
     }
