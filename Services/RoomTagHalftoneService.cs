@@ -14,6 +14,9 @@ namespace MK.Revit.RoomTagHalftone.Services
         public int CreatedHostTags { get; set; }
         public int CreatedLinkedTags { get; set; }
         public int UnhiddenTags { get; set; }
+        public int FilteredDuplicateTags { get; set; }
+        public int KeptTags { get; set; }
+        public int DetectedSpaces { get; set; }
         public int HalftonedTags { get; set; }
         public int AlreadyHalftonedTags { get; set; }
         public int SkippedRooms { get; set; }
@@ -25,12 +28,14 @@ namespace MK.Revit.RoomTagHalftone.Services
     }
 
     /// <summary>
-    /// Core engine for showing hidden room tags, tagging untagged host and linked rooms,
+    /// Core engine for showing hidden room tags, filtering overlapping/duplicate room tags
+    /// (keeping 1 Architectural tag per Room & per MEP Space), tagging untagged host and linked rooms,
     /// and applying/resetting halftone graphic overrides across Revit 2021-2026.
     /// </summary>
     public static class RoomTagHalftoneService
     {
         public const string TxShowAndHalftone = "MK Show & Halftone Room Tags";
+        public const string TxFilterDuplicates = "MK Filter Duplicate Room Tags";
         public const string TxApplyHalftone = "MK Halftone Room Tags";
         public const string TxResetHalftone = "MK Reset Room Tag Halftone";
         public const string TxAutoHalftone = "MK Auto-Halftone Room Tags";
@@ -39,46 +44,28 @@ namespace MK.Revit.RoomTagHalftone.Services
         {
             if (string.IsNullOrEmpty(name)) return false;
             return name.Equals(TxShowAndHalftone, StringComparison.OrdinalIgnoreCase)
+                || name.Equals(TxFilterDuplicates, StringComparison.OrdinalIgnoreCase)
                 || name.Equals(TxApplyHalftone, StringComparison.OrdinalIgnoreCase)
                 || name.Equals(TxResetHalftone, StringComparison.OrdinalIgnoreCase)
                 || name.Equals(TxAutoHalftone, StringComparison.OrdinalIgnoreCase);
         }
 
         /// <summary>
-        /// Full workflow:
+        /// Full 1-click workflow:
         /// 1. Ensures Room Tags category is visible (reporting exact View Template if locked).
-        /// 2. Unhides all element-hidden room tags in the active view.
-        /// 3. Tags all untagged rooms in the host model AND visible linked architectural models (Revit 2021-2026).
-        /// 4. Applies Halftone graphic override to every room tag in the active view.
+        /// 2. Scans existing Room Tags and MEP Spaces, filters duplicate/stacked tags to keep
+        ///    at most ONE visible tag per Room and per MEP Space (prioritizing Architectural links).
+        /// 3. Unhides kept hidden tags and hides duplicate/overlapping tags cleanly (non-destructive).
+        /// 4. Collects all untagged Host & Linked rooms (Revit 2021-2026), sorts by Architectural priority,
+        ///    and places at most ONE Room Tag per Room and per MEP Space.
+        /// 5. Runs a final visual overlap pass + applies Halftone override to every visible Room Tag.
         /// </summary>
         public static RoomTagRunResult ShowTagAndHalftone(Document doc, View activeView)
         {
             var result = new RoomTagRunResult();
 
-            if (doc == null || activeView == null)
-            {
-                result.ErrorMessage = "No active Revit document or view.";
+            if (!ValidateEditableView(doc, activeView, result))
                 return result;
-            }
-
-            if (doc.IsFamilyDocument)
-            {
-                result.ErrorMessage = "Open a project view (this tool does not run inside the Family Editor).";
-                return result;
-            }
-
-            if (doc.IsReadOnly)
-            {
-                result.ErrorMessage = "The active document is read-only and cannot be modified.";
-                return result;
-            }
-
-            if (activeView.IsTemplate || !activeView.AreGraphicsOverridesAllowed() ||
-                !FilteredElementCollector.IsViewValidForElementIteration(doc, activeView.Id))
-            {
-                result.ErrorMessage = "Open a graphical project view (Floor Plan, Reflected Ceiling Plan, Section, or Elevation).";
-                return result;
-            }
 
             Category roomTagCat = Category.GetCategory(doc, BuiltInCategory.OST_RoomTags);
             if (roomTagCat == null)
@@ -120,11 +107,11 @@ namespace MK.Revit.RoomTagHalftone.Services
 
             if (canTagRoomsInView && !hasRoomTagType)
             {
-                result.WarningMessage = "No Room Tag family is loaded in this project, so new tags could not be placed. Existing tags were still processed.";
+                result.WarningMessage = "No Room Tag family is loaded in this project, so new tags could not be placed. Existing tags were still filtered and halftoned.";
             }
             else if (!canTagRoomsInView)
             {
-                result.WarningMessage = "Active view is not a Floor Plan or Ceiling Plan — existing room tags were unhidden and halftoned, but auto-tagging untagged rooms requires a Floor/Ceiling Plan view.";
+                result.WarningMessage = "Active view is not a Floor Plan or Ceiling Plan — existing room tags were unhidden, deduplicated, and halftoned, but auto-tagging untagged rooms requires a Floor/Ceiling Plan view.";
             }
 
             using (var tx = new Transaction(doc, TxShowAndHalftone))
@@ -144,115 +131,150 @@ namespace MK.Revit.RoomTagHalftone.Services
                         result.CategoryUnhidden = true;
                     }
 
-                    // Step 2: Gather primary + dependent views to avoid duplicate tagging
+                    // Step 2: Build MEP Space spatial index for the active view (enforces max 1 Room Tag per Space)
+                    var spaceIndex = new ViewSpaceIndex(doc, activeView);
+                    result.DetectedSpaces = spaceIndex.Count;
+
+                    // Step 3: Collect existing Room Tags in this view family & filter duplicates (Arch priority + 1 per Space)
                     HashSet<long> familyViewIds = GetRelatedViewIdValues(doc, activeView);
-                    var taggedRoomKeys = new HashSet<string>(StringComparer.Ordinal);
-                    var hiddenTagIds = new List<ElementId>();
+                    var tagById = new Dictionary<long, RoomTag>();
+                    var existingCandidates = CollectExistingTagCandidates(doc, activeView, familyViewIds, spaceIndex, tagById);
 
-                    using (var allTagsCollector = new FilteredElementCollector(doc)
-                        .OfCategory(BuiltInCategory.OST_RoomTags)
-                        .WhereElementIsNotElementType())
+                    var (keptExisting, duplicateExisting) = RoomTagDeduplicator.FilterExistingTags(existingCandidates);
+
+                    // Unhide ONLY the winning kept tags that were hidden
+                    var toUnhide = new List<ElementId>();
+                    foreach (TagCandidateInfo k in keptExisting)
                     {
-                        foreach (RoomTag tag in allTagsCollector.OfType<RoomTag>())
-                        {
-                            if (!familyViewIds.Contains(RevitCompat.GetIdValue(tag.OwnerViewId)))
-                                continue;
-
-                            if (!tag.IsOrphaned && tag.TaggedRoomId != null)
-                            {
-                                string key = RevitCompat.MakeLinkKey(tag.TaggedRoomId);
-                                if (!string.IsNullOrEmpty(key))
-                                    taggedRoomKeys.Add(key);
-                            }
-
-                            if (tag.IsHidden(activeView) && tag.CanBeHidden(activeView))
-                            {
-                                hiddenTagIds.Add(tag.Id);
-                            }
-                        }
+                        if (k.IsCurrentlyHidden && tagById.TryGetValue(k.ElementIdValue, out RoomTag rt) && rt.CanBeHidden(activeView))
+                            toUnhide.Add(rt.Id);
                     }
 
-                    // Step 3: Unhide individually hidden Room Tags
-                    if (hiddenTagIds.Count > 0)
+                    // Hide any duplicate / stacked / orphaned tags that were currently visible
+                    var toHide = new List<ElementId>();
+                    foreach (TagCandidateInfo dup in duplicateExisting)
                     {
-                        try
-                        {
-                            activeView.UnhideElements(hiddenTagIds);
-                            result.UnhiddenTags = hiddenTagIds.Count;
-                        }
-                        catch
-                        {
-                            // Fallback: unhide one-by-one so one problematic element never blocks others
-                            foreach (ElementId id in hiddenTagIds)
-                            {
-                                try
-                                {
-                                    activeView.UnhideElements(new List<ElementId> { id });
-                                    result.UnhiddenTags++;
-                                }
-                                catch { }
-                            }
-                        }
+                        if (!dup.IsCurrentlyHidden && tagById.TryGetValue(dup.ElementIdValue, out RoomTag rt) && rt.CanBeHidden(activeView))
+                            toHide.Add(rt.Id);
                     }
+
+                    result.UnhiddenTags = SafeUnhideElements(activeView, toUnhide);
+                    result.FilteredDuplicateTags = SafeHideElements(activeView, toHide);
 
                     doc.Regenerate();
 
-                    // Step 4: Place new tags for untagged Host & Linked rooms (Floor/Ceiling/Engineering Plans only)
-                    if (canTagRoomsInView && hasRoomTagType)
+                    // Refresh kept state & bounding boxes after unhide/hide so new placements avoid overlapping them
+                    var keptList = new List<TagCandidateInfo>();
+                    var claimedRoomKeys = new HashSet<string>(StringComparer.Ordinal);
+                    var claimedSpaces = new HashSet<long>();
+
+                    foreach (TagCandidateInfo k in keptExisting)
                     {
-                        // 4a. Host rooms visible in planView
-                        using (var hostRooms = new FilteredElementCollector(doc, planView.Id)
-                            .OfCategory(BuiltInCategory.OST_Rooms)
-                            .WhereElementIsNotElementType())
+                        if (tagById.TryGetValue(k.ElementIdValue, out RoomTag rt))
                         {
-                            (int created, int skipped) = PlaceTagsFromCollector(doc, planView, hostRooms.OfType<Room>(), null, taggedRoomKeys, filterByPlanRange: false);
-                            result.CreatedHostTags += created;
-                            result.SkippedRooms += skipped;
+                            k.ViewBox = GetViewPlanBox2D(rt, activeView);
                         }
-
-                        // 4b. Linked architectural rooms (Works on Revit 2021-2026!)
-                        using (var linkCollector = new FilteredElementCollector(doc, planView.Id)
-                            .OfClass(typeof(RevitLinkInstance)))
-                        {
-                            foreach (RevitLinkInstance linkInst in linkCollector.OfType<RevitLinkInstance>())
-                            {
-                                Document linkDoc = linkInst.GetLinkDocument();
-                                if (linkDoc == null) continue;
-
-#if REVIT2024_OR_GREATER
-                                using (var linkedRooms = new FilteredElementCollector(doc, planView.Id, linkInst.Id)
-                                    .OfCategory(BuiltInCategory.OST_Rooms)
-                                    .WhereElementIsNotElementType())
-                                {
-                                    (int created, int skipped) = PlaceTagsFromCollector(doc, planView, linkedRooms.OfType<Room>(), linkInst, taggedRoomKeys, filterByPlanRange: false);
-                                    result.CreatedLinkedTags += created;
-                                    result.SkippedRooms += skipped;
-                                }
-#else
-                                // Revit 2021-2023: collect rooms from linkDoc and filter by active plan ViewRange + CropBox
-                                using (var linkedRooms = new FilteredElementCollector(linkDoc)
-                                    .OfCategory(BuiltInCategory.OST_Rooms)
-                                    .WhereElementIsNotElementType())
-                                {
-                                    (int created, int skipped) = PlaceTagsFromCollector(doc, planView, linkedRooms.OfType<Room>(), linkInst, taggedRoomKeys, filterByPlanRange: true);
-                                    result.CreatedLinkedTags += created;
-                                    result.SkippedRooms += skipped;
-                                }
-#endif
-                            }
-                        }
-
-                        doc.Regenerate();
+                        keptList.Add(k);
+                        if (!string.IsNullOrEmpty(k.TaggedRoomKey))
+                            claimedRoomKeys.Add(k.TaggedRoomKey);
+                        if (k.SpaceIdValue.HasValue)
+                            claimedSpaces.Add(k.SpaceIdValue.Value);
                     }
 
-                    // Step 5: Apply Halftone to every visible RoomTag in activeView
+                    // Step 4: Place new tags for untagged Host & Linked rooms (Architectural priority first, max 1 per Space)
+                    if (canTagRoomsInView && hasRoomTagType)
+                    {
+                        PlacePrioritizedRoomTags(
+                            doc,
+                            planView,
+                            spaceIndex,
+                            keptList,
+                            claimedRoomKeys,
+                            claimedSpaces,
+                            out int createdLinked,
+                            out int createdHost,
+                            out int skipped);
+
+                        result.CreatedLinkedTags = createdLinked;
+                        result.CreatedHostTags = createdHost;
+                        result.SkippedRooms = skipped;
+
+                        doc.Regenerate();
+
+                        // Step 5: Final visual overlap check on currently visible tags in activeView
+                        // (catches any newly placed tag whose actual rendered box landed on top of a higher-priority tag)
+                        result.FilteredDuplicateTags += RunFinalVisibleDeduplicationPass(doc, activeView, spaceIndex);
+                    }
+
+                    // Step 6: Apply Halftone to every remaining visible RoomTag in activeView
                     ApplyHalftoneInTransaction(doc, activeView, enableHalftone: true, out int changed, out int alreadySet);
                     result.HalftonedTags = changed;
                     result.AlreadyHalftonedTags = alreadySet;
+                    result.KeptTags = changed + alreadySet;
 
                     if (tx.Commit() != TransactionStatus.Committed)
                     {
                         result.ErrorMessage = "Revit could not commit the room tag changes.";
+                        return result;
+                    }
+
+                    result.Success = true;
+                    return result;
+                }
+                catch (Exception ex)
+                {
+                    if (tx.GetStatus() == TransactionStatus.Started)
+                        tx.RollBack();
+
+                    result.ErrorMessage = ex.Message;
+                    return result;
+                }
+            }
+        }
+
+        /// <summary>
+        /// Dedicated command: scans visible Room Tags in the active view, filters out duplicate/stacked tags
+        /// (keeping ONLY ONE per Room, per MEP Space, and per stacked location — prioritizing Architectural links),
+        /// hides the duplicates cleanly, and does NOT create any new tags.
+        /// </summary>
+        public static RoomTagRunResult FilterDuplicateRoomTags(Document doc, View activeView)
+        {
+            var result = new RoomTagRunResult();
+
+            if (!ValidateEditableView(doc, activeView, result))
+                return result;
+
+            using (var tx = new Transaction(doc, TxFilterDuplicates))
+            {
+                if (tx.Start() != TransactionStatus.Started)
+                {
+                    result.ErrorMessage = "Revit could not start a transaction in this document.";
+                    return result;
+                }
+
+                try
+                {
+                    var spaceIndex = new ViewSpaceIndex(doc, activeView);
+                    result.DetectedSpaces = spaceIndex.Count;
+
+                    var tagById = new Dictionary<long, RoomTag>();
+                    var visibleCandidates = CollectVisibleTagCandidates(doc, activeView, spaceIndex, tagById);
+
+                    var (kept, filtered) = RoomTagDeduplicator.FilterExistingTags(visibleCandidates);
+                    result.KeptTags = kept.Count;
+
+                    var toHide = new List<ElementId>();
+                    foreach (TagCandidateInfo dup in filtered)
+                    {
+                        if (tagById.TryGetValue(dup.ElementIdValue, out RoomTag rt) && rt.CanBeHidden(activeView))
+                            toHide.Add(rt.Id);
+                    }
+
+                    result.FilteredDuplicateTags = SafeHideElements(activeView, toHide);
+
+                    if (tx.Commit() != TransactionStatus.Committed)
+                    {
+                        result.ErrorMessage = "Revit could not commit the duplicate filtering changes.";
                         return result;
                     }
 
@@ -278,19 +300,8 @@ namespace MK.Revit.RoomTagHalftone.Services
         {
             var result = new RoomTagRunResult();
 
-            if (doc == null || activeView == null)
-            {
-                result.ErrorMessage = "No active Revit document or view.";
+            if (!ValidateEditableView(doc, activeView, result))
                 return result;
-            }
-
-            if (doc.IsFamilyDocument || doc.IsReadOnly || activeView.IsTemplate ||
-                !activeView.AreGraphicsOverridesAllowed() ||
-                !FilteredElementCollector.IsViewValidForElementIteration(doc, activeView.Id))
-            {
-                result.ErrorMessage = "Open an editable graphical project view (Plan, Section, or Elevation).";
-                return result;
-            }
 
             string txName = enableHalftone ? TxApplyHalftone : TxResetHalftone;
             using (var tx = new Transaction(doc, txName))
@@ -348,7 +359,6 @@ namespace MK.Revit.RoomTagHalftone.Services
                 if (!FilteredElementCollector.IsViewValidForElementIteration(doc, activeView.Id))
                     return;
 
-                // If the Room Tags category is already halftoned at category level, no per-element work needed
                 Category cat = Category.GetCategory(doc, BuiltInCategory.OST_RoomTags);
                 if (cat != null)
                 {
@@ -391,10 +401,7 @@ namespace MK.Revit.RoomTagHalftone.Services
                                 activeView.SetElementOverrides(id, ogs);
                             }
                         }
-                        catch
-                        {
-                            // Ignore individual element override errors
-                        }
+                        catch { }
                     }
 
                     if (tx.Commit() != TransactionStatus.Committed)
@@ -410,6 +417,384 @@ namespace MK.Revit.RoomTagHalftone.Services
                     uiApp.Application.WriteJournalComment("MK Room Tag Halftone: " + ex.Message, false);
                 }
                 catch { }
+            }
+        }
+
+        private static bool ValidateEditableView(Document doc, View activeView, RoomTagRunResult result)
+        {
+            if (doc == null || activeView == null)
+            {
+                result.ErrorMessage = "No active Revit document or view.";
+                return false;
+            }
+
+            if (doc.IsFamilyDocument)
+            {
+                result.ErrorMessage = "Open a project view (this tool does not run inside the Family Editor).";
+                return false;
+            }
+
+            if (doc.IsReadOnly)
+            {
+                result.ErrorMessage = "The active document is read-only and cannot be modified.";
+                return false;
+            }
+
+            if (activeView.IsTemplate || !activeView.AreGraphicsOverridesAllowed() ||
+                !FilteredElementCollector.IsViewValidForElementIteration(doc, activeView.Id))
+            {
+                result.ErrorMessage = "Open a graphical project view (Floor Plan, Reflected Ceiling Plan, Section, or Elevation).";
+                return false;
+            }
+
+            return true;
+        }
+
+        private static List<TagCandidateInfo> CollectExistingTagCandidates(
+            Document doc,
+            View activeView,
+            HashSet<long> familyViewIds,
+            ViewSpaceIndex spaceIndex,
+            Dictionary<long, RoomTag> tagById)
+        {
+            var list = new List<TagCandidateInfo>();
+
+            using (var allTagsCollector = new FilteredElementCollector(doc)
+                .OfCategory(BuiltInCategory.OST_RoomTags)
+                .WhereElementIsNotElementType())
+            {
+                foreach (RoomTag tag in allTagsCollector.OfType<RoomTag>())
+                {
+                    if (!familyViewIds.Contains(RevitCompat.GetIdValue(tag.OwnerViewId)))
+                        continue;
+
+                    list.Add(BuildTagCandidate(doc, activeView, tag, spaceIndex, tagById));
+                }
+            }
+
+            return list;
+        }
+
+        private static List<TagCandidateInfo> CollectVisibleTagCandidates(
+            Document doc,
+            View activeView,
+            ViewSpaceIndex spaceIndex,
+            Dictionary<long, RoomTag> tagById)
+        {
+            var list = new List<TagCandidateInfo>();
+
+            using (var visibleCollector = new FilteredElementCollector(doc, activeView.Id)
+                .OfCategory(BuiltInCategory.OST_RoomTags)
+                .WhereElementIsNotElementType())
+            {
+                foreach (RoomTag tag in visibleCollector.OfType<RoomTag>())
+                {
+                    list.Add(BuildTagCandidate(doc, activeView, tag, spaceIndex, tagById));
+                }
+            }
+
+            return list;
+        }
+
+        private static TagCandidateInfo BuildTagCandidate(
+            Document doc,
+            View activeView,
+            RoomTag tag,
+            ViewSpaceIndex spaceIndex,
+            Dictionary<long, RoomTag> tagById)
+        {
+            long idVal = RevitCompat.GetIdValue(tag.Id);
+            tagById[idVal] = tag;
+
+            RevitCompat.InspectRoomTagSource(
+                doc,
+                tag,
+                out long linkInstIdVal,
+                out string sourceName,
+                out int priority,
+                out XYZ hostPoint,
+                out bool hasValidName);
+
+            long? spaceId = hostPoint != null ? spaceIndex.FindSpaceIdAtPoint(hostPoint) : null;
+
+            return new TagCandidateInfo
+            {
+                ElementIdValue = idVal,
+                TaggedRoomKey = (!tag.IsOrphaned && tag.TaggedRoomId != null)
+                    ? RevitCompat.MakeLinkKey(tag.TaggedRoomId)
+                    : string.Empty,
+                SpaceIdValue = spaceId,
+                LinkInstanceIdValue = linkInstIdVal,
+                SourceName = sourceName,
+                SourcePriority = priority,
+                IsOrphaned = tag.IsOrphaned,
+                IsCurrentlyHidden = tag.IsHidden(activeView),
+                HasValidRoomName = hasValidName,
+                X = hostPoint?.X ?? 0.0,
+                Y = hostPoint?.Y ?? 0.0,
+                ViewBox = GetViewPlanBox2D(tag, activeView)
+            };
+        }
+
+        private static PlanBox2D GetViewPlanBox2D(RoomTag tag, View activeView)
+        {
+            try
+            {
+                BoundingBoxXYZ bb = tag.get_BoundingBox(activeView);
+                if (bb != null && bb.Max.X > bb.Min.X && bb.Max.Y > bb.Min.Y)
+                {
+                    return new PlanBox2D(bb.Min.X, bb.Min.Y, bb.Max.X, bb.Max.Y);
+                }
+            }
+            catch { }
+
+            return default;
+        }
+
+        private sealed class PendingRoomPlacement
+        {
+            public LinkElementId LinkElementId { get; set; }
+            public TagCandidateInfo Candidate { get; set; }
+            public XYZ HostPoint { get; set; }
+            public bool IsFromLink { get; set; }
+        }
+
+        private static void PlacePrioritizedRoomTags(
+            Document hostDoc,
+            ViewPlan planView,
+            ViewSpaceIndex spaceIndex,
+            List<TagCandidateInfo> keptList,
+            HashSet<string> claimedRoomKeys,
+            HashSet<long> claimedSpaces,
+            out int createdLinked,
+            out int createdHost,
+            out int skipped)
+        {
+            createdLinked = 0;
+            createdHost = 0;
+            skipped = 0;
+
+            var candidates = new List<PendingRoomPlacement>();
+
+            // 1. Gather candidate rooms from ALL visible Linked Models (scored by Architectural priority)
+            using (var linkCollector = new FilteredElementCollector(hostDoc, planView.Id)
+                .OfClass(typeof(RevitLinkInstance)))
+            {
+                foreach (RevitLinkInstance linkInst in linkCollector.OfType<RevitLinkInstance>())
+                {
+                    Document linkDoc = linkInst.GetLinkDocument();
+                    if (linkDoc == null) continue;
+
+                    string linkLabel = (linkInst.Name ?? string.Empty) + " " + (linkDoc.Title ?? string.Empty);
+                    int linkPriority = RoomTagDeduplicator.ComputeSourcePriority(isFromLink: true, linkNameOrTitle: linkLabel);
+                    long linkInstIdVal = RevitCompat.GetIdValue(linkInst.Id);
+                    Transform xf = linkInst.GetTotalTransform();
+
+#if REVIT2024_OR_GREATER
+                    using (var linkedRooms = new FilteredElementCollector(hostDoc, planView.Id, linkInst.Id)
+                        .OfCategory(BuiltInCategory.OST_Rooms)
+                        .WhereElementIsNotElementType())
+                    {
+                        GatherRoomCandidates(hostDoc, planView, linkedRooms.OfType<Room>(), linkInst, linkInstIdVal, linkLabel, linkPriority, xf, spaceIndex, filterByPlanRange: false, candidates);
+                    }
+#else
+                    using (var linkedRooms = new FilteredElementCollector(linkDoc)
+                        .OfCategory(BuiltInCategory.OST_Rooms)
+                        .WhereElementIsNotElementType())
+                    {
+                        GatherRoomCandidates(hostDoc, planView, linkedRooms.OfType<Room>(), linkInst, linkInstIdVal, linkLabel, linkPriority, xf, spaceIndex, filterByPlanRange: true, candidates);
+                    }
+#endif
+                }
+            }
+
+            // 2. Gather candidate rooms from Host Model
+            int hostPriority = RoomTagDeduplicator.ComputeSourcePriority(isFromLink: false, linkNameOrTitle: hostDoc.Title);
+            using (var hostRooms = new FilteredElementCollector(hostDoc, planView.Id)
+                .OfCategory(BuiltInCategory.OST_Rooms)
+                .WhereElementIsNotElementType())
+            {
+                GatherRoomCandidates(hostDoc, planView, hostRooms.OfType<Room>(), null, -1, hostDoc.Title, hostPriority, Transform.Identity, spaceIndex, filterByPlanRange: false, candidates);
+            }
+
+            // 3. Sort ALL candidate rooms by Architectural priority DESC so Arch link rooms claim each Space/location FIRST!
+            candidates.Sort((a, b) =>
+            {
+                int cmp = b.Candidate.SourcePriority.CompareTo(a.Candidate.SourcePriority);
+                if (cmp != 0) return cmp;
+                cmp = b.Candidate.HasValidRoomName.CompareTo(a.Candidate.HasValidRoomName);
+                if (cmp != 0) return cmp;
+                return a.Candidate.ElementIdValue.CompareTo(b.Candidate.ElementIdValue);
+            });
+
+            // 4. Place at most ONE Room Tag per Room, per MEP Space, and per overlapping stack
+            foreach (PendingRoomPlacement item in candidates)
+            {
+                if (RoomTagDeduplicator.IsDuplicateOfKept(item.Candidate, keptList, claimedRoomKeys, claimedSpaces))
+                    continue;
+
+                try
+                {
+                    RoomTag newTag = hostDoc.Create.NewRoomTag(
+                        item.LinkElementId,
+                        new UV(item.HostPoint.X, item.HostPoint.Y),
+                        planView.Id);
+
+                    if (newTag != null)
+                    {
+                        if (newTag.IsOrphaned)
+                        {
+                            try { hostDoc.Delete(newTag.Id); } catch { }
+                            skipped++;
+                        }
+                        else
+                        {
+                            item.Candidate.ElementIdValue = RevitCompat.GetIdValue(newTag.Id);
+                            keptList.Add(item.Candidate);
+                            if (!string.IsNullOrEmpty(item.Candidate.TaggedRoomKey))
+                                claimedRoomKeys.Add(item.Candidate.TaggedRoomKey);
+                            if (item.Candidate.SpaceIdValue.HasValue)
+                                claimedSpaces.Add(item.Candidate.SpaceIdValue.Value);
+
+                            if (item.IsFromLink) createdLinked++;
+                            else createdHost++;
+                        }
+                    }
+                    else
+                    {
+                        skipped++;
+                    }
+                }
+                catch
+                {
+                    skipped++;
+                }
+            }
+        }
+
+        private static void GatherRoomCandidates(
+            Document hostDoc,
+            ViewPlan planView,
+            IEnumerable<Room> rooms,
+            RevitLinkInstance linkInstance,
+            long linkInstIdVal,
+            string sourceName,
+            int priority,
+            Transform xf,
+            ViewSpaceIndex spaceIndex,
+            bool filterByPlanRange,
+            List<PendingRoomPlacement> output)
+        {
+            foreach (Room room in rooms)
+            {
+                if (room == null || room.Area <= 0.0) continue;
+
+                XYZ hostPoint;
+                if (filterByPlanRange)
+                {
+                    if (!RevitCompat.IsRoomVisibleInPlanView(hostDoc, planView, room, xf, out hostPoint))
+                        continue;
+                }
+                else
+                {
+                    if (!(room.Location is LocationPoint lp)) continue;
+                    hostPoint = xf.OfPoint(lp.Point);
+                }
+
+                LinkElementId lid = linkInstance != null
+                    ? new LinkElementId(linkInstance.Id, room.Id)
+                    : new LinkElementId(room.Id);
+
+                string key = RevitCompat.MakeLinkKey(lid);
+                long? spaceId = spaceIndex.FindSpaceIdAtPoint(hostPoint);
+
+                output.Add(new PendingRoomPlacement
+                {
+                    LinkElementId = lid,
+                    HostPoint = hostPoint,
+                    IsFromLink = linkInstance != null,
+                    Candidate = new TagCandidateInfo
+                    {
+                        ElementIdValue = RevitCompat.GetIdValue(room.Id),
+                        TaggedRoomKey = key,
+                        SpaceIdValue = spaceId,
+                        LinkInstanceIdValue = linkInstIdVal,
+                        SourceName = sourceName,
+                        SourcePriority = priority,
+                        IsOrphaned = false,
+                        IsCurrentlyHidden = false,
+                        HasValidRoomName = !string.IsNullOrWhiteSpace(room.Name),
+                        X = hostPoint.X,
+                        Y = hostPoint.Y
+                    }
+                });
+            }
+        }
+
+        private static int RunFinalVisibleDeduplicationPass(Document doc, View activeView, ViewSpaceIndex spaceIndex)
+        {
+            var tagById = new Dictionary<long, RoomTag>();
+            var visibleCandidates = CollectVisibleTagCandidates(doc, activeView, spaceIndex, tagById);
+            if (visibleCandidates.Count <= 1) return 0;
+
+            var (_, filtered) = RoomTagDeduplicator.FilterExistingTags(visibleCandidates);
+            if (filtered.Count == 0) return 0;
+
+            var toHide = new List<ElementId>();
+            foreach (TagCandidateInfo dup in filtered)
+            {
+                if (tagById.TryGetValue(dup.ElementIdValue, out RoomTag rt) && rt.CanBeHidden(activeView))
+                    toHide.Add(rt.Id);
+            }
+
+            return SafeHideElements(activeView, toHide);
+        }
+
+        private static int SafeUnhideElements(View activeView, List<ElementId> ids)
+        {
+            if (ids == null || ids.Count == 0) return 0;
+            try
+            {
+                activeView.UnhideElements(ids);
+                return ids.Count;
+            }
+            catch
+            {
+                int count = 0;
+                foreach (ElementId id in ids)
+                {
+                    try
+                    {
+                        activeView.UnhideElements(new List<ElementId> { id });
+                        count++;
+                    }
+                    catch { }
+                }
+                return count;
+            }
+        }
+
+        private static int SafeHideElements(View activeView, List<ElementId> ids)
+        {
+            if (ids == null || ids.Count == 0) return 0;
+            try
+            {
+                activeView.HideElements(ids);
+                return ids.Count;
+            }
+            catch
+            {
+                int count = 0;
+                foreach (ElementId id in ids)
+                {
+                    try
+                    {
+                        activeView.HideElements(new List<ElementId> { id });
+                        count++;
+                    }
+                    catch { }
+                }
+                return count;
             }
         }
 
@@ -430,72 +815,6 @@ namespace MK.Revit.RoomTagHalftone.Services
                 }
             }
             return ids;
-        }
-
-        private static (int created, int skipped) PlaceTagsFromCollector(
-            Document hostDoc,
-            ViewPlan planView,
-            IEnumerable<Room> rooms,
-            RevitLinkInstance linkInstance,
-            HashSet<string> taggedRoomKeys,
-            bool filterByPlanRange)
-        {
-            int created = 0;
-            int skipped = 0;
-            Transform xf = linkInstance != null ? linkInstance.GetTotalTransform() : Transform.Identity;
-
-            foreach (Room room in rooms)
-            {
-                if (room == null || room.Area <= 0.0) continue;
-
-                XYZ hostPoint;
-                if (filterByPlanRange)
-                {
-                    if (!RevitCompat.IsRoomVisibleInPlanView(hostDoc, planView, room, xf, out hostPoint))
-                        continue;
-                }
-                else
-                {
-                    if (!(room.Location is LocationPoint lp)) continue;
-                    hostPoint = xf.OfPoint(lp.Point);
-                }
-
-                LinkElementId linkElementId = linkInstance != null
-                    ? new LinkElementId(linkInstance.Id, room.Id)
-                    : new LinkElementId(room.Id);
-
-                string key = RevitCompat.MakeLinkKey(linkElementId);
-                if (!taggedRoomKeys.Add(key))
-                    continue;
-
-                try
-                {
-                    RoomTag newTag = hostDoc.Create.NewRoomTag(linkElementId, new UV(hostPoint.X, hostPoint.Y), planView.Id);
-                    if (newTag != null)
-                    {
-                        if (newTag.IsOrphaned)
-                        {
-                            try { hostDoc.Delete(newTag.Id); } catch { }
-                            skipped++;
-                        }
-                        else
-                        {
-                            created++;
-                        }
-                    }
-                    else
-                    {
-                        skipped++;
-                    }
-                }
-                catch
-                {
-                    // One unplaced/out-of-phase/out-of-crop room must never abort tagging the rest
-                    skipped++;
-                }
-            }
-
-            return (created, skipped);
         }
 
         private static void ApplyHalftoneInTransaction(Document doc, View activeView, bool enableHalftone, out int changed, out int alreadyMatching)
@@ -524,10 +843,7 @@ namespace MK.Revit.RoomTagHalftone.Services
                             changed++;
                         }
                     }
-                    catch
-                    {
-                        // Skip elements that cannot accept graphic overrides in this view
-                    }
+                    catch { }
                 }
             }
         }
