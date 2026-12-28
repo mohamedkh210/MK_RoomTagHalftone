@@ -33,19 +33,32 @@ namespace MK.Revit.RoomTagHalftone
 
                 if (splitButton != null)
                 {
-                    // 1. Primary default action: Show + Tag + Halftone
+                    // 1. Primary default action: Show + Deduplicate (Arch / 1 per Space) + Tag + Halftone
                     var mainBtnData = new PushButtonData(
                         "MK_RoomTagHalftone_MainBtn",
                         "Room Tag\nHalftone",
                         assemblyPath,
                         typeof(ShowAndHalftoneCommand).FullName)
                     {
-                        ToolTip = "MK Room Tag Halftone — Show, Auto-Tag (Host + Linked) & Halftone Room Tags",
-                        LongDescription = "Unhides hidden Room Tags (category & elements), tags all untagged host and linked architectural rooms in the active plan view, and applies Halftone graphic override.",
+                        ToolTip = "MK Room Tag Halftone — Show, Deduplicate (Arch Priority / 1 per Space), Auto-Tag & Halftone",
+                        LongDescription = "Unhides Room Tags, filters duplicate/stacked tags to keep only ONE Architectural Room Tag per Room and per MEP Space, tags untagged host & linked rooms (max 1 per Space), and applies Halftone override.",
                         LargeImage = IconHelper.CreateRoomTagHalftoneIcon(32),
                         Image = IconHelper.CreateRoomTagHalftoneIcon(16)
                     };
                     splitButton.AddPushButton(mainBtnData);
+
+                    // 2. Filter duplicate/stacked room tags only (keep 1 Arch tag per Room/Space)
+                    var filterDupData = new PushButtonData(
+                        "MK_RoomTagHalftone_FilterDupBtn",
+                        "Filter Duplicate\nRoom Tags",
+                        assemblyPath,
+                        typeof(FilterDuplicatesCommand).FullName)
+                    {
+                        ToolTip = "Filter duplicate/overlapping Room Tags in the active view, keeping only 1 Architectural tag per Room and per MEP Space.",
+                        LargeImage = IconHelper.CreateFilterDuplicatesIcon(32),
+                        Image = IconHelper.CreateFilterDuplicatesIcon(16)
+                    };
+                    splitButton.AddPushButton(filterDupData);
 
                     // 2. Halftone existing tags only (works on Plans, RCPs, Sections, Elevations)
                     var halftoneOnlyData = new PushButtonData(
